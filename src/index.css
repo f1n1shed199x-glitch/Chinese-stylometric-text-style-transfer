@@ -1,0 +1,52 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --font-serif: "Noto Serif SC", "Songti SC", "STSong", "SimSun", Georgia, serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --color-paper: #FAF8F5;
+  --color-ink: #1C1917;
+  --color-ink-muted: #57534E;
+  --color-border-warm: #E7E5E4;
+  --color-vermilion: #B42318;
+  --color-vermilion-dark: #912018;
+  --color-indigo-ink: #1E3A5F;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--color-paper);
+    color: var(--color-ink);
+  }
+
+  .literary-prose {
+    font-family: var(--font-serif);
+    line-height: 1.85;
+    letter-spacing: 0.01em;
+  }
+
+  .tabular-figure {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Subtle paper-toned scrollbar */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #D6D3D1;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #A8A29E;
+}

@@ -1,0 +1,6 @@
+{
+  "name": "墨纹 MoWen",
+  "description": "中文文学文体学分析与受控仿写工作台：集浏览器端中文定量文体计算、AI 质性规则提炼与意群级受控仿写于一体的纸墨风格创作工具。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

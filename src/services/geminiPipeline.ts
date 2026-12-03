@@ -1,15 +1,22 @@
 import { BASELINE_KEYS, CHINESE_LITERARY_BASELINE } from '../config/baseline';
 import { FAST_MODEL, PRO_MODEL } from '../config/models';
+import { retrieveExemplars } from '../engine/exemplarRetriever';
+import { compileStylePrompt } from '../engine/promptCompiler';
 import {
   analyzeStylometry,
   cleanAndChunkText,
+  computeBurrowsDelta,
   stratifiedSampleChunks,
 } from '../engine/stylometryEngine';
 import type {
+  BaselineMetricKey,
+  CritiqueReport,
+  MetricGap,
   QualitativeRules,
   QuantitativeMetrics,
   SceneExemplar,
   SceneType,
+  StyleIntensity,
   StyleProfile,
 } from '../types/stylometry';
 
@@ -512,3 +519,420 @@ export async function buildStyleProfileFromText(
 
   return profile;
 }
+
+// ============================================================================
+// STAGE 3: Controlled Transfer, Critic Evaluation, and Targeted Refinement
+// ============================================================================
+
+export interface GenerateStyledTextParams {
+  profile: StyleProfile;
+  sourceText: string;
+  intensity: StyleIntensity;
+  useProModel: boolean;
+  modelId?: string;
+  signal?: AbortSignal;
+  onProgress?: (msg: string) => void;
+}
+
+export interface GenerateStyledTextResult {
+  outputText: string;
+  compiledPrompt: string;
+  usedExemplars: SceneExemplar[];
+  translatedRules: string[];
+  detectedScene: SceneType;
+}
+
+function splitLongTextIntoWindows(text: string, minLen = 600, maxLen = 900): string[] {
+  const paragraphs = text
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  if (paragraphs.length === 0) return [];
+
+  const windows: string[] = [];
+  let buffer: string[] = [];
+  let bufferLen = 0;
+
+  const flush = () => {
+    if (buffer.length > 0) {
+      windows.push(buffer.join('\n\n'));
+      buffer = [];
+      bufferLen = 0;
+    }
+  };
+
+  for (const para of paragraphs) {
+    if (para.length > maxLen) {
+      flush();
+      const sentences = para.match(/[^。！？!?]+[。！？!?]+["”」』]?|[^。！？!?]+$/g) ?? [para];
+      let sub = '';
+      for (const s of sentences) {
+        if (sub.length > 0 && sub.length + s.length > maxLen) {
+          windows.push(sub.trim());
+          sub = s;
+        } else {
+          sub += s;
+        }
+      }
+      if (sub.trim()) windows.push(sub.trim());
+      continue;
+    }
+
+    if (bufferLen === 0) {
+      buffer.push(para);
+      bufferLen = para.length;
+      if (bufferLen >= minLen) flush();
+      continue;
+    }
+
+    if (bufferLen + para.length <= maxLen) {
+      buffer.push(para);
+      bufferLen += para.length;
+      if (bufferLen >= minLen) flush();
+    } else {
+      flush();
+      buffer.push(para);
+      bufferLen = para.length;
+      if (bufferLen >= minLen) flush();
+    }
+  }
+  flush();
+
+  if (windows.length >= 2 && windows[windows.length - 1].length < 220) {
+    const tail = windows.pop()!;
+    windows[windows.length - 1] = `${windows[windows.length - 1]}\n\n${tail}`;
+  }
+
+  return windows;
+}
+
+function stripOuterCommentary(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/^```(?:\w+)?\s*([\s\S]*?)\s*```$/);
+  return (fenced ? fenced[1] : trimmed).trim();
+}
+
+/**
+ * Controlled literary style transfer supporting single-pass (<= 1200 chars)
+ * and sliding-window paragraph continuation (> 1200 chars with 180-char context bridge).
+ */
+export async function generateStyledText(
+  params: GenerateStyledTextParams,
+): Promise<GenerateStyledTextResult> {
+  const { profile, sourceText, intensity, useProModel, modelId, signal, onProgress } = params;
+  const trimmedSource = sourceText.trim();
+  if (!trimmedSource) {
+    throw new Error('请输入待仿写的源文本。');
+  }
+
+  const targetModel = modelId?.trim() || (useProModel ? PRO_MODEL : FAST_MODEL);
+  const { detectedScene, selected: usedExemplars } = retrieveExemplars(
+    trimmedSource,
+    profile.exemplars,
+    3,
+  );
+
+  const previewCompiled = compileStylePrompt({
+    profile,
+    sourceText: trimmedSource,
+    intensity,
+    selectedExemplars: usedExemplars,
+  });
+
+  if (trimmedSource.length <= 1200) {
+    onProgress?.(`正在调用 ${targetModel} 以意群为颗粒度生成初稿……`);
+    const res = await callWithRetry(
+      () =>
+        postJson<{ outputText: string }>(
+          '/api/gemini/transfer',
+          {
+            systemInstruction: previewCompiled.systemInstruction,
+            userPrompt: previewCompiled.userPrompt,
+            useProModel,
+            modelId: targetModel,
+          },
+          signal,
+        ),
+      { maxRetries: 2, signal },
+    );
+
+    return {
+      outputText: stripOuterCommentary(res.outputText),
+      compiledPrompt: previewCompiled.systemInstruction,
+      usedExemplars,
+      translatedRules: previewCompiled.translatedRules,
+      detectedScene,
+    };
+  }
+
+  // Long-text sliding window mode (> 1200 chars)
+  const windows = splitLongTextIntoWindows(trimmedSource, 600, 900);
+  const rewrittenParts: string[] = [];
+  let previousContext: string | undefined;
+
+  for (let i = 0; i < windows.length; i++) {
+    if (signal?.aborted) {
+      throw new DOMException('任务已中止', 'AbortError');
+    }
+    onProgress?.(`正在滑动窗口仿写第 ${i + 1}/${windows.length} 段（承接上文文气）……`);
+
+    const windowText = windows[i];
+    const windowRetrieval = retrieveExemplars(windowText, profile.exemplars, 3);
+    const compiled = compileStylePrompt({
+      profile,
+      sourceText: windowText,
+      intensity,
+      selectedExemplars:
+        windowRetrieval.selected.length > 0 ? windowRetrieval.selected : usedExemplars,
+      previousContext,
+    });
+
+    const res = await callWithRetry(
+      () =>
+        postJson<{ outputText: string }>(
+          '/api/gemini/transfer',
+          {
+            systemInstruction: compiled.systemInstruction,
+            userPrompt: compiled.userPrompt,
+            useProModel,
+            modelId: targetModel,
+          },
+          signal,
+        ),
+      { maxRetries: 2, signal },
+    );
+
+    const cleanedPart = stripOuterCommentary(res.outputText);
+    rewrittenParts.push(cleanedPart);
+    previousContext = cleanedPart.slice(-180);
+  }
+
+  return {
+    outputText: rewrittenParts.join('\n\n'),
+    compiledPrompt: previewCompiled.systemInstruction,
+    usedExemplars,
+    translatedRules: previewCompiled.translatedRules,
+    detectedScene,
+  };
+}
+
+interface CoreGapSpec {
+  key: BaselineMetricKey;
+  label: string;
+  getVal: (m: QuantitativeMetrics) => number;
+  floor: number;
+}
+
+const CORE_GAP_SPECS: CoreGapSpec[] = [
+  { key: 'sentenceLenMean', label: '整句平均字数', getVal: (m) => m.sentenceLenMean, floor: 8 },
+  { key: 'clauseLenMean', label: '意合分句长度', getVal: (m) => m.clauseLenMean, floor: 4 },
+  { key: 'dePer1k', label: '“的”字密度(千字)', getVal: (m) => m.functionWordFreq['的'] ?? 0, floor: 10 },
+  { key: 'archaicWordPer1k', label: '文言成分密度(千字)', getVal: (m) => m.archaicWordPer1k, floor: 4 },
+  { key: 'dashPer1k', label: '破折号密度(千字)', getVal: (m) => m.punctuationPer1k.dash, floor: 2 },
+  { key: 'dialogueRatio', label: '对话篇幅占比', getVal: (m) => m.dialogueRatio, floor: 0.15 },
+];
+
+export interface EvaluateTransferParams {
+  profile: StyleProfile;
+  sourceText: string;
+  generatedText: string;
+  round: number;
+  modelId?: string;
+  signal?: AbortSignal;
+}
+
+/**
+ * Evaluate transfer quality via local Burrows' Delta recalculation + LLM semantic fidelity critique.
+ */
+export async function evaluateTransferQuality(
+  params: EvaluateTransferParams,
+): Promise<CritiqueReport> {
+  const { profile, sourceText, generatedText, round, modelId, signal } = params;
+
+  const beforeMetrics = analyzeStylometry(sourceText);
+  const afterMetrics = analyzeStylometry(generatedText);
+
+  const beforeDelta = computeBurrowsDelta(beforeMetrics, profile.quantitative);
+  const afterDelta = computeBurrowsDelta(afterMetrics, profile.quantitative);
+  const deltaImprovementPct =
+    beforeDelta > 0.001
+      ? Math.round(((beforeDelta - afterDelta) / beforeDelta) * 1000) / 10
+      : 0;
+
+  const isShortText = sourceText.replace(/\s+/g, '').length < 200;
+  const warnLimit = isShortText ? 45 : 28;
+  const failLimit = isShortText ? 80 : 52;
+
+  const metricGaps: MetricGap[] = CORE_GAP_SPECS.map((spec) => {
+    const targetValue = spec.getVal(profile.quantitative);
+    const actualValue = spec.getVal(afterMetrics);
+    const denom = Math.max(Math.abs(targetValue), spec.floor);
+    const deviationPct = Math.round(((actualValue - targetValue) / denom) * 1000) / 10;
+    const absDev = Math.abs(deviationPct);
+    const status: MetricGap['status'] =
+      absDev <= warnLimit ? 'ok' : absDev <= failLimit ? 'warn' : 'fail';
+
+    return {
+      key: spec.key,
+      label: spec.label,
+      targetValue: Math.round(targetValue * 1000) / 1000,
+      actualValue: Math.round(actualValue * 1000) / 1000,
+      deviationPct,
+      status,
+    };
+  });
+
+  const metricSummaryLines = [
+    `Burrows' Delta 距离变化：${beforeDelta.toFixed(3)} → ${afterDelta.toFixed(3)}（贴近度变化 ${deltaImprovementPct >= 0 ? '+' : ''}${deltaImprovementPct}%）`,
+    isShortText ? '注意：源文本不足 200 字，局部标点与密度统计仅作宽松参考。' : '',
+    ...metricGaps.map(
+      (g) =>
+        `- ${g.label}：目标 ${g.targetValue} vs 改写 ${g.actualValue}（偏差 ${g.deviationPct >= 0 ? '+' : ''}${g.deviationPct}%，状态：${g.status}）`,
+    ),
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const critiqueModel = modelId?.trim() || FAST_MODEL;
+
+  const llmReview = await callWithRetry(
+    () =>
+      postJson<{
+        semanticFidelityScore: number;
+        fluencyScore: number;
+        violatedAntiPatterns: string[];
+        actionableFeedback: string[];
+      }>(
+        '/api/gemini/critique',
+        {
+          profileName: profile.name,
+          styleSummary: profile.qualitative.styleSummary,
+          antiPatterns: profile.qualitative.antiPatterns,
+          sourceText,
+          generatedText,
+          metricSummary: metricSummaryLines,
+          modelId: critiqueModel,
+        },
+        signal,
+      ),
+    { maxRetries: 2, signal },
+  );
+
+  const semanticFidelityScore = Math.max(
+    0,
+    Math.min(100, Math.round(Number(llmReview.semanticFidelityScore) || 0)),
+  );
+  const fluencyScore = Math.max(
+    0,
+    Math.min(100, Math.round(Number(llmReview.fluencyScore) || 0)),
+  );
+  const violatedAntiPatterns = Array.isArray(llmReview.violatedAntiPatterns)
+    ? llmReview.violatedAntiPatterns.map((s) => String(s).trim()).filter(Boolean)
+    : [];
+  const actionableFeedback = Array.isArray(llmReview.actionableFeedback)
+    ? llmReview.actionableFeedback.map((s) => String(s).trim()).filter(Boolean)
+    : [];
+
+  const passed =
+    semanticFidelityScore >= 82 && fluencyScore >= 80 && violatedAntiPatterns.length === 0;
+
+  return {
+    round,
+    beforeDelta,
+    afterDelta,
+    deltaImprovementPct,
+    semanticFidelityScore,
+    fluencyScore,
+    metricGaps,
+    violatedAntiPatterns,
+    actionableFeedback,
+    passed,
+  };
+}
+
+export interface RefineStyledTextParams {
+  profile: StyleProfile;
+  sourceText: string;
+  draftText: string;
+  critique: CritiqueReport;
+  intensity: StyleIntensity;
+  useProModel: boolean;
+  modelId?: string;
+  signal?: AbortSignal;
+}
+
+/**
+ * Targeted refinement pass driven by CriticReport metric gaps, anti-patterns, and feedback.
+ */
+export async function refineStyledText(params: RefineStyledTextParams): Promise<string> {
+  const { profile, sourceText, draftText, critique, intensity, useProModel, modelId, signal } =
+    params;
+
+  const targetModel = modelId?.trim() || (useProModel ? PRO_MODEL : FAST_MODEL);
+
+  const failingGaps = critique.metricGaps.filter((g) => g.status !== 'ok');
+  const gapInstructions =
+    failingGaps.length > 0
+      ? failingGaps
+          .map(
+            (g) =>
+              `- ${g.label}：目标 ${g.targetValue}，当前草稿 ${g.actualValue}（偏差 ${g.deviationPct >= 0 ? '+' : ''}${g.deviationPct}%），请向目标值自然靠拢。`,
+          )
+          .join('\n')
+      : '- 各项定量文体指标整体达标，重点优化局部语感与文学自然度。';
+
+  const antiInstructions =
+    critique.violatedAntiPatterns.length > 0
+      ? critique.violatedAntiPatterns.map((a, i) => `${i + 1}. 必须消除禁忌项：${a}`).join('\n')
+      : '（无禁忌项违规）';
+
+  const feedbackInstructions =
+    critique.actionableFeedback.length > 0
+      ? critique.actionableFeedback.map((f, i) => `${i + 1}. ${f}`).join('\n')
+      : '1. 在忠实原意的前提下进一步打磨目标作家的节奏与呼吸感。';
+
+  const systemInstruction = `你是“墨纹 MoWen”定向精修引擎（Refiner）。请依据质检诊断单，对当前仿写草稿执行精准修订。
+核心要求：
+1. 目标文风：${profile.name}（强度：${intensity === 'light' ? '轻度润色' : intensity === 'deep' ? '深度仿写' : '标准迁移'}）。
+2. 总纲参考：${profile.qualitative.styleSummary}
+3. 以「意群」为修订颗粒度，优先修复诊断单指出的指标偏离、禁忌违规与保真/流畅度短板，切忌破坏已经写得精彩的句段。
+4. 100% 忠实于源文本的事实、人物与因果逻辑。
+5. 仅输出精修后的纯文学正文，严禁输出任何解释性前后缀、修改说明或 Markdown 标记。`;
+
+  const userPrompt = `【源文本（事实基准）】：
+${sourceText.trim()}
+
+【当前第 ${critique.round} 轮仿写草稿】：
+${draftText.trim()}
+
+【本次质检诊断单（定向修改依据）】：
+- 当前评分：原意保真 ${critique.semanticFidelityScore}/100，语言流畅 ${critique.fluencyScore}/100，Burrows' Delta ${critique.afterDelta.toFixed(3)}
+- 偏离的定量文体指标：
+${gapInstructions}
+- 触发的写作禁忌：
+${antiInstructions}
+- 具体修改建议：
+${feedbackInstructions}
+
+请直接输出定向精修后的完整中文文学正文：`;
+
+  const res = await callWithRetry(
+    () =>
+      postJson<{ outputText: string }>(
+        '/api/gemini/refine',
+        {
+          systemInstruction,
+          userPrompt,
+          useProModel,
+          modelId: targetModel,
+        },
+        signal,
+      ),
+    { maxRetries: 2, signal },
+  );
+
+  return stripOuterCommentary(res.outputText);
+}
+

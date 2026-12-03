@@ -284,6 +284,202 @@ async function startServer() {
     }
   });
 
+  // Stage 3: Controlled Style Transfer Generation
+  app.post('/api/gemini/transfer', async (req: Request, res: Response) => {
+    try {
+      const { systemInstruction, userPrompt, useProModel, modelId } = req.body as {
+        systemInstruction?: string;
+        userPrompt?: string;
+        useProModel?: boolean;
+        modelId?: string;
+      };
+
+      if (!systemInstruction || !userPrompt) {
+        res.status(400).json({ error: '缺少系统提示词或待仿写源文本。' });
+        return;
+      }
+
+      const ai = createGeminiClient();
+      const targetModel =
+        typeof modelId === 'string' && modelId.trim()
+          ? modelId.trim()
+          : useProModel
+            ? PRO_MODEL
+            : FAST_MODEL;
+
+      const response = await ai.models.generateContent({
+        model: targetModel,
+        contents: userPrompt,
+        config: {
+          systemInstruction,
+        },
+      });
+
+      const outputText = (response.text ?? '').trim();
+      if (!outputText) {
+        res.status(502).json({ error: '模型返回为空，未能生成仿写正文。' });
+        return;
+      }
+
+      res.json({ data: { outputText }, modelUsed: targetModel });
+    } catch (err) {
+      const { status, message } = formatGeminiError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  const CRITIQUE_SCHEMA = {
+    type: Type.OBJECT,
+    properties: {
+      semanticFidelityScore: {
+        type: Type.NUMBER,
+        description: '0~100 整数评分：衡量改写稿是否忠实保留源文本的全部事实、人物、动作与逻辑因果（不遗漏、不编造新情节）。',
+      },
+      fluencyScore: {
+        type: Type.NUMBER,
+        description: '0~100 整数评分：衡量中文表达的自然流畅度、文学质感及是否摆脱生硬翻译腔或机械拼凑感。',
+      },
+      violatedAntiPatterns: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description: '列出改写稿中实际触犯的写作禁忌项（若未触犯任何禁忌，必须返回空数组 []）。',
+      },
+      actionableFeedback: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description: '2~4 条具体可执行的定向修改建议，指向具体意群、节奏或用词调整方向。',
+      },
+    },
+    required: [
+      'semanticFidelityScore',
+      'fluencyScore',
+      'violatedAntiPatterns',
+      'actionableFeedback',
+    ],
+  };
+
+  // Stage 3: Critic Semantic Fidelity & Anti-Pattern Evaluation
+  app.post('/api/gemini/critique', async (req: Request, res: Response) => {
+    try {
+      const {
+        profileName,
+        styleSummary,
+        antiPatterns,
+        sourceText,
+        generatedText,
+        metricSummary,
+        modelId,
+      } = req.body as {
+        profileName?: string;
+        styleSummary?: string;
+        antiPatterns?: string[];
+        sourceText?: string;
+        generatedText?: string;
+        metricSummary?: string;
+        modelId?: string;
+      };
+
+      if (!sourceText || !generatedText) {
+        res.status(400).json({ error: '缺少源文本或改写文本，无法执行评审。' });
+        return;
+      }
+
+      const ai = createGeminiClient();
+      const targetModel =
+        typeof modelId === 'string' && modelId.trim() ? modelId.trim() : FAST_MODEL;
+
+      const systemInstruction = `你是一位严格客观的中文文学审校评审专家（Critic）。你的职责是对“受控仿写稿”进行原意保真度、中文流畅度与禁忌项核查，并严格输出符合 Schema 的 JSON。
+评审标准：
+1. 允许并鼓励以「意群」为单位自由拆合句子、调整语序和替换修辞——不要因为句数与原文不同而扣分！
+2. 仅当遗漏重要事实、扭曲人物关系/逻辑因果或凭空编造新情节时，才扣减 semanticFidelityScore。
+3. 核查改写稿是否真实触犯了提供的 antiPatterns 清单；若未触犯，violatedAntiPatterns 必须返回空数组 []，切勿吹毛求疵。
+4. actionableFeedback 必须具体可执行，便于下一轮 Refiner 精准修订。`;
+
+      const antiList =
+        Array.isArray(antiPatterns) && antiPatterns.length > 0
+          ? antiPatterns.map((a, i) => `${i + 1}. ${a}`).join('\n')
+          : '（无特定禁忌项）';
+
+      const userPrompt = `【目标文风】：${profileName || '未命名文风'}
+【文风总纲】：${styleSummary || '无'}
+【写作禁忌清单】：
+${antiList}
+${metricSummary ? `\n【本地文体指标对比参考】：\n${metricSummary}` : ''}
+
+【源文本】：
+"""
+${sourceText}
+"""
+
+【待评审仿写稿】：
+"""
+${generatedText}
+"""
+
+请严格按照 JSON Schema 输出评分、触犯的禁忌项与具体精修建议。`;
+
+      const response = await ai.models.generateContent({
+        model: targetModel,
+        contents: userPrompt,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: CRITIQUE_SCHEMA,
+        },
+      });
+
+      const parsed = parseModelJson<Record<string, unknown>>(response.text);
+      res.json({ data: parsed, modelUsed: targetModel });
+    } catch (err) {
+      const { status, message } = formatGeminiError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // Stage 3: Targeted Refiner Pass
+  app.post('/api/gemini/refine', async (req: Request, res: Response) => {
+    try {
+      const { systemInstruction, userPrompt, useProModel, modelId } = req.body as {
+        systemInstruction?: string;
+        userPrompt?: string;
+        useProModel?: boolean;
+        modelId?: string;
+      };
+
+      if (!systemInstruction || !userPrompt) {
+        res.status(400).json({ error: '缺少精修指令或草稿正文。' });
+        return;
+      }
+
+      const ai = createGeminiClient();
+      const targetModel =
+        typeof modelId === 'string' && modelId.trim()
+          ? modelId.trim()
+          : useProModel
+            ? PRO_MODEL
+            : FAST_MODEL;
+
+      const response = await ai.models.generateContent({
+        model: targetModel,
+        contents: userPrompt,
+        config: {
+          systemInstruction,
+        },
+      });
+
+      const outputText = (response.text ?? '').trim();
+      if (!outputText) {
+        res.status(502).json({ error: '模型返回为空，未能完成定向精修。' });
+        return;
+      }
+
+      res.json({ data: { outputText }, modelUsed: targetModel });
+    } catch (err) {
+      const { status, message } = formatGeminiError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
   // Frontend serving: Vite dev middleware in development, static dist in production
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');

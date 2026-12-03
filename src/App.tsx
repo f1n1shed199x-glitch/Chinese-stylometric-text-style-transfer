@@ -1,12 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import {
-  ArrowRight,
-  BookMarked,
-  Check,
-  ChevronDown,
-  Feather,
-  SlidersHorizontal,
-} from 'lucide-react';
+import { Check, ChevronDown, SlidersHorizontal } from 'lucide-react';
 import {
   DEFAULT_MODEL_SELECTION,
   MODEL_PRESETS,
@@ -15,6 +8,7 @@ import {
 } from './config/models';
 import { ProfileLibraryView } from './components/ProfileLibraryView';
 import { ProfilerView } from './components/ProfilerView';
+import { TransferStudioView } from './components/TransferStudioView';
 import { deleteProfile, getProfiles, saveProfile } from './services/storageService';
 import type { StyleProfile } from './types/stylometry';
 
@@ -121,7 +115,7 @@ export default function App() {
     setModelMenuOpen(false);
   };
 
-  // Global profile CRUD handlers synced across ProfilerView & ProfileLibraryView
+  // Global profile CRUD handlers synced across all 3 workspaces
   const handleSaveProfile = (profile: StyleProfile) => {
     const updatedList = saveProfile(profile);
     setProfiles(updatedList);
@@ -137,6 +131,11 @@ export default function App() {
     const updatedList = saveProfile(profile);
     setProfiles(updatedList);
     setActiveProfileId(profile.id);
+    setActiveTab('studio');
+  };
+
+  const handleSelectTargetFromLibrary = (id: string) => {
+    setActiveProfileId(id);
     setActiveTab('studio');
   };
 
@@ -324,8 +323,11 @@ export default function App() {
         )}
 
         {activeTab === 'studio' && (
-          <StudioStage3Placeholder
-            activeProfile={activeProfile}
+          <TransferStudioView
+            profiles={profiles}
+            activeProfileId={activeProfileId}
+            onSelectProfile={(id) => setActiveProfileId(id)}
+            modelSelection={modelSelection}
             onGoProfiler={() => setActiveTab('profiler')}
             onGoLibrary={() => setActiveTab('library')}
           />
@@ -335,7 +337,7 @@ export default function App() {
           <ProfileLibraryView
             profiles={profiles}
             activeProfileId={activeProfileId}
-            onSelectTarget={(id) => setActiveProfileId(id)}
+            onSelectTarget={handleSelectTargetFromLibrary}
             onEditInProfiler={handleEditInProfiler}
             onImportProfile={handleImportProfile}
             onDeleteProfile={handleDeleteProfile}
@@ -366,95 +368,4 @@ const NavTabButton: React.FC<NavTabButtonProps> = ({ active, label, onClick }) =
       <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-[#B42318]" aria-hidden="true" />
     )}
   </button>
-);
-
-interface StudioStage3PlaceholderProps {
-  activeProfile: StyleProfile | null;
-  onGoProfiler: () => void;
-  onGoLibrary: () => void;
-}
-
-const StudioStage3Placeholder: React.FC<StudioStage3PlaceholderProps> = ({
-  activeProfile,
-  onGoProfiler,
-  onGoLibrary,
-}) => (
-  <div className="max-w-3xl mx-auto px-6 py-14">
-    <div className="bg-white border border-[#E7E5E4] rounded-lg p-8 md:p-10 space-y-6">
-      <div className="flex items-center gap-3">
-        <div className="w-10 h-10 rounded-md bg-[#FAF8F5] border border-[#E7E5E4] flex items-center justify-center shrink-0">
-          <Feather className="w-5 h-5 text-[#B42318]" />
-        </div>
-        <div>
-          <p className="text-xs font-medium text-[#78716C]">
-            第 3 阶段上线 · 意群级受控仿写与闭环精修
-          </p>
-          <h1 className="text-xl font-serif font-semibold text-[#1C1917] mt-0.5">
-            受控仿写工作台
-          </h1>
-        </div>
-      </div>
-
-      {activeProfile && (
-        <div className="bg-[#FAF8F5] border border-[#E7E5E4] rounded-md p-4 space-y-1.5 text-xs">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[#78716C]">当前已就绪目标文风资产</span>
-            <span className="font-mono text-[#57534E] tabular-figure">
-              {activeProfile.exemplars.length} 条场景范例 ·{' '}
-              {activeProfile.qualitative.antiPatterns.length} 条禁忌词
-            </span>
-          </div>
-          <p className="text-sm font-serif font-semibold text-[#1C1917]">{activeProfile.name}</p>
-          <p className="text-[#57534E] leading-relaxed line-clamp-2">
-            {activeProfile.qualitative.styleSummary}
-          </p>
-        </div>
-      )}
-
-      <p className="text-sm text-[#44403C] leading-relaxed">
-        本工作区将在第 3 阶段完整接入提示词编译器、场景范例检索器与 Critic-Refiner
-        质检精修闭环。改写将以「意群（语义单元）」为颗粒度重构句法节奏，而非机械逐句直译，并提供意群左右对照与行内差异高亮两种审校模式。
-      </p>
-
-      <div className="border-t border-[#F0EEEB] pt-5 space-y-2.5">
-        <p className="text-xs font-semibold text-[#1C1917] flex items-center gap-1.5">
-          <BookMarked className="w-3.5 h-3.5 text-[#78716C]" />
-          第 3 阶段交付能力
-        </p>
-        <ul className="space-y-2 text-sm text-[#57534E]">
-          {[
-            'Z-score 显著偏离维度自动转译为中文写作硬约束',
-            '三档文风强度（轻度润色 / 标准迁移 / 深度仿写）与 Prompt 透明预览',
-            '超 1,200 字自动触发自然段滑动窗口与上段 180 字文气承接',
-            'Burrows’ Delta 距离重算 + 语义保真评审 + 最多 2 轮自动定向精修',
-          ].map((item, idx) => (
-            <li key={idx} className="flex items-baseline gap-2.5">
-              <span className="text-xs font-mono text-[#A8A29E] tabular-figure">
-                0{idx + 1}.
-              </span>
-              <span>{item}</span>
-            </li>
-          ))}
-        </ul>
-      </div>
-
-      <div className="pt-2 flex flex-wrap items-center gap-3">
-        <button
-          type="button"
-          onClick={onGoLibrary}
-          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-[#1E3A5F] hover:bg-[#162C49] rounded-md transition-colors cursor-pointer"
-        >
-          前往文风资产库管理与对比
-          <ArrowRight className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={onGoProfiler}
-          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-[#1C1917] bg-[#FAF8F5] hover:bg-[#F0EEEB] border border-[#E7E5E4] rounded-md transition-colors cursor-pointer"
-        >
-          返回文风提炼工坊
-        </button>
-      </div>
-    </div>
-  </div>
 );
